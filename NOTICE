@@ -13,6 +13,9 @@ Based on these works, both under the Apache License, Version 2.0:
 Changes from herdr-agents-tree:
 
 - Renamed from agents-tree to subagent-tree.
-- Claude Code's background tasks also show on macOS.
+- Claude Code's background tasks also show on macOS, and one lookup covers all terminals of a machine.
+- Named subagents show their name.
+- Clicking a subagent opens its own view in Claude Code (open.js).
+- Rows keep updating after a layout switch, and in continued sessions.
 
 preview.png is unchanged from herdr-agents-tree.

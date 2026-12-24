@@ -7,7 +7,8 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import { exec, hc, agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import { open } from "./open.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -75,9 +76,13 @@ function duration(ms) {
 // Claude Code's in-process subagents: herdr-core lists them flat per terminal in `records`. The parent of a nested one is only in Claude's
 // meta.json, found through ~/.claude/sessions/<pid>.json on the terminal's machine.
 // A subagent waiting on its own subagent drops out of records; meta.json keeps it as a waiting row.
-const META = String.raw`sid=$(grep -o '"sessionId":"[^"]*"' ~/.claude/sessions/$1.json | cut -d'"' -f4); [ -n "$sid" ] && grep -H . ~/.claude/projects/*/"$sid"/subagents/agent-*.meta.json`;
+const META = String.raw`sid=$(grep -o '"sessionId":"[^"]*"' ~/.claude/sessions/$1.json | head -1 | cut -d'"' -f4); [ -n "$sid" ] && ls -t ~/.claude/projects/*/"$sid"/subagents/agent-*.meta.json | tr '\n' '\0' | xargs -0 grep -H .`;
 
-// Background tasks, one "pid<TAB>command" line per task, for the terminal process $1. If that is a fish wrapper (Herdr's new-terminal
+// When subagents started, "id timestamp" per line: $1 is Claude's pid, the rest are their ids.
+const STARTS = String.raw`sid=$(grep -o '"sessionId":"[^"]*"' ~/.claude/sessions/$1.json | head -1 | cut -d'"' -f4); shift
+for id; do echo "$id $(head -1 ~/.claude/projects/*/"$sid"/subagents/agent-"$id".jsonl | grep -o '"timestamp":"[^"]*"' | head -1)"; done`;
+
+// Background tasks, one "terminal pid<TAB>pid<TAB>command" line per task, for the terminal processes given. If one is a fish wrapper (Herdr's new-terminal
 // menu starts agents as `fish -ic "command <agent>"`), the agent is its child. How each agent runs commands:
 // claude: direct children that are its Bash shells (zsh -c "source <shell-snapshot> ... eval '<command>'").
 // agy: children or grandchildren (a task runs under a helper `agy` process) whose stdin is a pty of their own (its MCP servers sit on pipes).
@@ -87,12 +92,12 @@ const META = String.raw`sid=$(grep -o '"sessionId":"[^"]*"' ~/.claude/sessions/$
 // Only commands running 5s or more count, so quick ones don't flicker (a long foreground command shows too).
 const TASKS = String.raw`emit() {
   [ "$(ps -o etimes= -p $1)" -ge 5 ] || return
-  printf '%s\t%s\n' $1 "$(tr '\n\0' '  ' < /proc/$1/cmdline | sed "s/.*&& eval '//; s/' < \/dev\/null.*//")"
+  printf '%s\t%s\t%s\n' $root $1 "$(tr '\n\0' '  ' < /proc/$1/cmdline | sed "s/.*&& eval '//; s/' < \/dev\/null.*//")"
 }
-a=$1
 # macOS has no /proc: the same Bash shells of claude, read from ps.
-[ -d /proc ] || { ps -axo pid=,ppid=,etime=,command= | awk -v a=$a '$2 == a && /shell-snapshots/ && $3 !~ /^00:0[0-4]$/ {
-  pid = $1; sub(/.*&& eval \047/, ""); sub(/\047 < \/dev\/null.*/, ""); gsub(/\\012/, " "); printf "%s\t%s\n", pid, $0 }'; exit 0; }
+[ -d /proc ] || { k=$(pgrep -d, -P "$(echo "$@" | tr ' ' ,)") && ps -o pid=,ppid=,etime=,command= -p "$k" | awk '/shell-snapshots/ && $3 !~ /^00:0[0-4]$/ {
+  pid = $1; root = $2; sub(/.*&& eval \047/, ""); sub(/\047 < \/dev\/null.*/, ""); gsub(/\\012/, " "); printf "%s\t%s\t%s\n", root, pid, $0 }'; exit 0; }
+for root; do a=$root
 [ "$(cat /proc/$a/comm)" = fish ] && { c=$(pgrep -P $a | head -1); [ -n "$c" ] && a=$c; }
 case "$(cat /proc/$a/comm)" in
   claude) for p in $(pgrep -P $a); do grep -aq shell-snapshots /proc/$p/cmdline && emit $p; done;;
@@ -104,7 +109,10 @@ case "$(cat /proc/$a/comm)" in
     l=$(readlink /proc/$p/fd/0)
     case "$l" in /dev/pts/*) [ "$l" != "$(readlink /proc/$a/fd/0)" ] && emit $p;; esac
   done;;
-esac; true`;
+esac; done; true`;
+
+// `vps/t7` runs on vps, `t7` here.
+const machineOf = (address) => (address.includes("/") ? address.split("/")[0] : null);
 
 // The agent's icon from the app's program table: a one-color glyph or a picture.
 function icon(p, size, color) {
@@ -124,8 +132,12 @@ export default class Agents extends View {
     cx.timer.every(30000, (cx) => cx.notify());
     this.recs = new Map();
     this.meta = {};
+    this.tries = {};
+    this.tasks = new Map();
     // Records come live with terminals(); the loop only waits on meta.json lookups.
     cx.spawn(async (cx) => {
+      // Without this the first poll never resumes when the layout is switched away and back.
+      await cx.sleep(50);
       for (;;) {
         await this.poll().catch(() => {});
         cx.notify();
@@ -136,23 +148,32 @@ export default class Agents extends View {
 
   async poll() {
     const recs = new Map();
-    for (const t of terminals()) {
-      const tasks = await this.loadTasks(t);
+    const all = terminals();
+    // Tasks show after 5s, so a look every 3s does.
+    if (Date.now() - (this.tasksAt ?? 0) >= 3000) {
+      this.tasksAt = Date.now();
+      this.tasks = await this.loadTasks(all);
+    }
+    for (const t of all) {
+      const tasks = this.tasks.get(t.address) ?? [];
       const ids = Object.keys(t.records ?? {});
       if (!ids.length) {
         if (tasks.length) recs.set(t.address, tasks);
         continue;
       }
-      if (ids.some((id) => !(id in this.meta))) await this.loadMeta(t.address, t.foreground?.pid, ids);
+      // A record can come a moment before its meta.json: look a few times.
+      const unknown = ids.filter((id) => !this.meta[id] && (this.tries[id] ?? 0) < 5);
+      if (unknown.length) await this.loadMeta(t, unknown);
       const rows = new Map();
       // Live records, plus every ancestor that is waiting on one of them.
       const add = (id, r) => {
         if (rows.has(id)) return;
         const m = this.meta[id];
-        const p = m?.parent;
+        // A named parent is listed under its record's id, not its file's.
+        const p = m?.parent && (ids.find((x) => this.meta[x]?.file === m.parent) ?? m.parent);
         if (p && !t.records[p] && this.meta[p]) add(p, null);
         const parent = p && rows.has(p) ? `${t.address}#${p}` : t.address;
-        rows.set(id, { address: `${t.address}#${id}`, name: r?.title || m?.desc || id, status: r ? r.state : "idle", rec: true, parent });
+        rows.set(id, { address: `${t.address}#${id}`, who: m?.name, name: r?.title || m?.desc || id, status: r ? r.state : "idle", rec: true, sub: id, parent });
       };
       for (const id of ids) add(id, t.records[id]);
       recs.set(t.address, [...rows.values(), ...tasks]);
@@ -160,32 +181,90 @@ export default class Agents extends View {
     this.recs = recs;
   }
 
-  async loadTasks(t) {
-    const f = t.foreground;
-    const names = [f?.name, ...(f?.argv ?? [])].map((w) => String(w ?? "").split("/").pop());
-    if (!f?.pid || !names.some((n) => ["claude", "agy", "pi", "opencode"].includes(n))) return [];
-    const on = t.address.includes("/") ? t.address.split("/")[0] : null;
-    const r = await exec("sh", ["-c", TASKS, "sh", String(f.pid)], { on }).catch(() => null);
-    return [...(r?.stdout ?? "").matchAll(/^(\d+)\t(.*)$/gm)].map((m) => ({
-      address: `${t.address}#task-${m[1]}`,
-      name: m[2].trim().split(/\s+/).map((w) => (w.startsWith("/") ? w.split("/").pop() : w)).join(" "),
-      status: "working",
-      rec: true,
-      parent: t.address,
+  async loadTasks(all) {
+    const machines = new Map();
+    for (const t of all) {
+      const f = t.foreground;
+      const names = [f?.name, ...(f?.argv ?? [])].map((w) => String(w ?? "").split("/").pop());
+      if (!f?.pid || !names.some((n) => ["claude", "agy", "pi", "opencode"].includes(n))) continue;
+      const on = machineOf(t.address);
+      if (!machines.has(on)) machines.set(on, new Map());
+      machines.get(on).set(String(f.pid), t.address);
+    }
+    const tasks = new Map();
+    await Promise.all([...machines].map(async ([on, pids]) => {
+      const r = await exec("sh", ["-c", TASKS, "sh", ...pids.keys()], { on }).catch(() => null);
+      for (const m of (r?.stdout ?? "").matchAll(/^(\d+)\t(\d+)\t(.*)$/gm)) {
+        const parent = pids.get(m[1]);
+        if (!parent) continue;
+        if (!tasks.has(parent)) tasks.set(parent, []);
+        tasks.get(parent).push({
+          address: `${parent}#task-${m[2]}`,
+          name: m[3].trim().split(/\s+/).map((w) => (w.startsWith("/") ? w.split("/").pop() : w)).join(" "),
+          status: "working",
+          rec: true,
+          parent,
+        });
+      }
     }));
+    return tasks;
   }
 
-  async loadMeta(addr, pid, ids) {
-    for (const id of ids) this.meta[id] ??= null;
-    if (!pid) return;
-    const on = addr.includes("/") ? addr.split("/")[0] : null;
-    const r = await exec("sh", ["-c", META, "sh", String(pid)], { on });
+  async loadMeta(t, ids) {
+    for (const id of ids) this.tries[id] = (this.tries[id] ?? 0) + 1;
+    if (!t.foreground?.pid) return;
+    const r = await exec("sh", ["-c", META, "sh", String(t.foreground.pid)], { on: machineOf(t.address) });
+    const named = [];
     for (const m of r.stdout.matchAll(/agent-([^./]+)\.meta\.json:(\{.*\})$/gm)) {
       try {
         const j = JSON.parse(m[2]);
-        this.meta[m[1]] = { desc: j.description, parent: j.parentAgentId };
+        const meta = { file: m[1], desc: j.description, parent: j.parentAgentId, name: j.name, type: j.agentType };
+        this.meta[m[1]] = meta;
+        if (j.name) named.push(meta);
       } catch {}
     }
+    // A named subagent's record has another id than its file, saved nowhere: the newest with its description.
+    for (const id of ids) this.meta[id] ??= named.find((m) => m.desc === t.records[id]?.title);
+  }
+
+  // Shows the terminal a row runs in and, for a subagent, opens its own view there.
+  jump(k, cx) {
+    const terminal = k.address.split("#")[0];
+    // A helper terminal without a pane can't be focused.
+    if (panes().some((p) => p.terminal === terminal)) run("pane.focus", { terminal });
+    else this.peek(terminal);
+    const meta = this.meta[k.sub];
+    if (!meta || this.opening) return;
+    this.opening = true;
+    cx.spawn(async (cx) => {
+      try {
+        const pick = meta.name ? (l) => l.findIndex((r) => r.label === meta.name) : await this.pickUnnamed(terminal, meta);
+        await open({
+          read: async () => (await hc(["read", terminal])).stdout,
+          press: (keys) => hc(["keys", terminal, ...keys]),
+          sleep: (ms) => cx.sleep(ms),
+        }, pick);
+      } catch {} finally {
+        this.opening = false;
+      }
+    });
+  }
+
+  // Claude lists unnamed subagents by type, with a text that changes as they work. Several of one type
+  // are told apart by their order, which is the order they started in.
+  async pickUnnamed(terminal, meta) {
+    const t = terminals().find((t) => t.address === terminal);
+    const same = Object.keys(t?.records ?? {}).filter((id) => this.meta[id] && !this.meta[id].name && this.meta[id].type === meta.type);
+    let nth = 0;
+    if (same.length > 1) {
+      const r = await exec("sh", ["-c", STARTS, "sh", String(t.foreground?.pid), ...same], { on: machineOf(terminal) });
+      const at = new Map(r.stdout.trim().split("\n").map((l) => l.split(" ")));
+      nth = same.sort((a, b) => (at.get(a) < at.get(b) ? -1 : 1)).indexOf(meta.file);
+    }
+    return (l) => {
+      const found = l.flatMap((r, i) => (r.label === meta.type ? [i] : []));
+      return found.length === same.length ? found[nth] ?? -1 : -1;
+    };
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
@@ -303,13 +382,14 @@ export default class Agents extends View {
       .text_size(12.5)
       .when(on, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
-      // A record has no terminal: go to the agent that runs it.
-      .on_click(() => (k.rec ? run("pane.focus", { terminal: k.address.split("#")[0] }) : this.peek(k.address)))
+      // A record has no terminal of its own.
+      .on_click((_e, cx) => (k.rec ? this.jump(k, cx) : this.peek(k.address)))
       .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+      .when(Boolean(k.who), el => el.child(div().flex_none().max_w(110).mr(5).truncate().text_color(t.muted).child(k.who)))
+      .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : k.who ? t.dim : t.muted).child(`${k.who ? "\u00b7 " : ""}${k.name || k.template || k.program?.name || k.address}`))
       .when(Boolean(this.progress(t, k.report)), (el) => el.child(div().mr(6).child(this.progress(t, k.report))))
       .child(this.status(t, { status: st }, compact));
   }
