@@ -1,0 +1,18 @@
+Subagent tree, a mod for Herdr
+Copyright 2026 Chi Nguyen
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Based on these works, both under the Apache License, Version 2.0:
+
+- herdr-agents-tree by Johannes Hund
+  https://github.com/h0ru5/herdr-agents-tree (commit 23a1c78)
+- The `agents` mod that ships with Herdr 0.1.13, by the Herdr authors
+  https://github.com/herdrdev/herdr-app
+
+Changes from herdr-agents-tree:
+
+- Renamed from agents-tree to subagent-tree.
+- Claude Code's background tasks also show on macOS.
+
+preview.png is unchanged from herdr-agents-tree.
