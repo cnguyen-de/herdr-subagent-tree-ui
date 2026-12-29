@@ -111,6 +111,11 @@ case "$(cat /proc/$a/comm)" in
   done;;
 esac; done; true`;
 
+// ms: how long a lookup may run, when it counts as stuck, and how long found tasks are shown without a newer look.
+const LOOKUP = 10000;
+const STUCK = 15000;
+const TASKS_FRESH = 25000;
+
 // `vps/t7` runs on vps, `t7` here.
 const machineOf = (address) => (address.includes("/") ? address.split("/")[0] : null);
 
@@ -134,51 +139,58 @@ export default class Agents extends View {
     this.meta = {};
     this.tries = {};
     this.tasks = new Map();
-    // Records come live with terminals(); the loop only waits on meta.json lookups.
-    cx.spawn(async (cx) => {
-      // Without this the first poll never resumes when the layout is switched away and back.
-      await cx.sleep(50);
-      for (;;) {
+    // Records come live with terminals() at every render; only meta.json and tasks need looking up. A call into the app can
+    // stay pending for ever, so no lookup is waited on for good: after STUCK ms the next one starts beside it.
+    cx.timer.every(1000, (cx) => {
+      const now = Date.now();
+      if (this.polling && now - this.polling < STUCK) return;
+      this.polling = now;
+      cx.spawn(async (cx) => {
         await this.poll().catch(() => {});
+        if (this.polling === now) this.polling = 0;
         cx.notify();
-        await cx.sleep(1000);
-      }
+      });
     });
   }
 
   async poll() {
-    const recs = new Map();
     const all = terminals();
     // Tasks show after 5s, so a look every 3s does.
-    if (Date.now() - (this.tasksAt ?? 0) >= 3000) {
-      this.tasksAt = Date.now();
-      this.tasks = await this.loadTasks(all);
+    const now = Date.now();
+    if (now - (this.tasksAt ?? 0) >= 3000) {
+      this.tasksAt = now;
+      const tasks = await this.loadTasks(all);
+      // A stuck look that comes back late must not replace a newer one.
+      if (this.tasksAt === now) {
+        this.tasks = tasks;
+        this.tasksSeen = Date.now();
+      }
     }
     for (const t of all) {
-      const tasks = this.tasks.get(t.address) ?? [];
-      const ids = Object.keys(t.records ?? {});
-      if (!ids.length) {
-        if (tasks.length) recs.set(t.address, tasks);
-        continue;
-      }
       // A record can come a moment before its meta.json: look a few times.
-      const unknown = ids.filter((id) => !this.meta[id] && (this.tries[id] ?? 0) < 5);
+      const unknown = Object.keys(t.records ?? {}).filter((id) => !this.meta[id] && (this.tries[id] ?? 0) < 5);
       if (unknown.length) await this.loadMeta(t, unknown);
-      const rows = new Map();
-      // Live records, plus every ancestor that is waiting on one of them.
-      const add = (id, r) => {
-        if (rows.has(id)) return;
-        const m = this.meta[id];
-        // A named parent is listed under its record's id, not its file's.
-        const p = m?.parent && (ids.find((x) => this.meta[x]?.file === m.parent) ?? m.parent);
-        if (p && !t.records[p] && this.meta[p]) add(p, null);
-        const parent = p && rows.has(p) ? `${t.address}#${p}` : t.address;
-        rows.set(id, { address: `${t.address}#${id}`, who: m?.name, name: r?.title || m?.desc || id, status: r ? r.state : "idle", rec: true, sub: id, parent });
-      };
-      for (const id of ids) add(id, t.records[id]);
-      recs.set(t.address, [...rows.values(), ...tasks]);
     }
-    this.recs = recs;
+  }
+
+  // A terminal's subagent and task rows, from its records as they are now.
+  rows(t) {
+    // Tasks not looked up lately may be long over.
+    const tasks = Date.now() - (this.tasksSeen ?? 0) < TASKS_FRESH ? this.tasks.get(t.address) ?? [] : [];
+    const ids = Object.keys(t.records ?? {});
+    const rows = new Map();
+    // Live records, plus every ancestor that is waiting on one of them.
+    const add = (id, r) => {
+      if (rows.has(id)) return;
+      const m = this.meta[id];
+      // A named parent is listed under its record's id, not its file's.
+      const p = m?.parent && (ids.find((x) => this.meta[x]?.file === m.parent) ?? m.parent);
+      if (p && !t.records[p] && this.meta[p]) add(p, null);
+      const parent = p && rows.has(p) ? `${t.address}#${p}` : t.address;
+      rows.set(id, { address: `${t.address}#${id}`, who: m?.name, name: r?.title || m?.desc || id, status: r ? r.state : "idle", rec: true, sub: id, parent });
+    };
+    for (const id of ids) add(id, t.records[id]);
+    return [...rows.values(), ...tasks];
   }
 
   async loadTasks(all) {
@@ -193,7 +205,7 @@ export default class Agents extends View {
     }
     const tasks = new Map();
     await Promise.all([...machines].map(async ([on, pids]) => {
-      const r = await exec("sh", ["-c", TASKS, "sh", ...pids.keys()], { on }).catch(() => null);
+      const r = await exec("sh", ["-c", TASKS, "sh", ...pids.keys()], { on, timeout: LOOKUP }).catch(() => null);
       for (const m of (r?.stdout ?? "").matchAll(/^(\d+)\t(\d+)\t(.*)$/gm)) {
         const parent = pids.get(m[1]);
         if (!parent) continue;
@@ -213,7 +225,7 @@ export default class Agents extends View {
   async loadMeta(t, ids) {
     for (const id of ids) this.tries[id] = (this.tries[id] ?? 0) + 1;
     if (!t.foreground?.pid) return;
-    const r = await exec("sh", ["-c", META, "sh", String(t.foreground.pid)], { on: machineOf(t.address) });
+    const r = await exec("sh", ["-c", META, "sh", String(t.foreground.pid)], { on: machineOf(t.address), timeout: LOOKUP });
     const named = [];
     for (const m of r.stdout.matchAll(/agent-([^./]+)\.meta\.json:(\{.*\})$/gm)) {
       try {
@@ -423,6 +435,7 @@ export default class Agents extends View {
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
+    this.recs = new Map(all.map((k) => [k.address, this.rows(k)]));
     this.migratePins(all);
     const shown = focused()?.agent;
     const now = Date.now();
